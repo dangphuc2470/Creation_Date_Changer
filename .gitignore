@@ -368,6 +368,7 @@ FodyWeavers.xsd
 
 # Local data & temp test directories
 /test/
+/test_cases/
 /input/
 *.zip
 *.log
