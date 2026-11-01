@@ -361,3 +361,22 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# IDE and Editor
+.idea/
+.vscode/
+
+# Local data & temp test directories
+/test/
+/input/
+*.zip
+*.log
+*.txt
+err.txt
+new.sh
+commit_callback.py
+filter_callback.py
+filter_script.sh
+git_filter_repo_wrapper.py
+rewrite_authors.py
+et\ --soft*

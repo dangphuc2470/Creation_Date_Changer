@@ -431,6 +431,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
   PhotoEntry? _selectedPhoto; // for strip/preview
   bool _showPhotoGrid = false;
   final ScrollController _timelineScrollController = ScrollController();
+  final ScrollController _filmstripScrollController = ScrollController();
 
   // ── Import Progress State ────────────────────────────────────────────────
   bool _isImportingPhotos = false;
@@ -449,6 +450,8 @@ class _MapViewerScreenState extends State<MapViewerScreen>
   final Set<PhotoEntry> _selectedPhotoSet = {};
   PhotoEntry? _shiftStartPhoto;
   double _clusterJitterMeters = 5.0;
+  double _clusterSpreadMeters = 50.0;
+  bool _clusterUseInterpolation = true;
   int _maxClusterGroups = 3;
   bool _isWritingExif = false;
   int _exifTotal = 0;
@@ -656,10 +659,10 @@ class _MapViewerScreenState extends State<MapViewerScreen>
         }
 
         if (restoredEntries.isNotEmpty && mounted) {
-          restoredEntries.sort((a, b) => a.filename.compareTo(b.filename));
+          restoredEntries.sort(_comparePhotosByDate);
           setState(() {
             _photos.addAll(restoredEntries);
-            _photos.sort((a, b) => a.filename.compareTo(b.filename));
+            _photos.sort(_comparePhotosByDate);
           });
           await _autoInsertGeotaggedPhotoPoints(restoredEntries);
           if (!mounted) return;
@@ -884,6 +887,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
     HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
     _mapAnimationController?.dispose();
     _timelineScrollController.dispose();
+    _filmstripScrollController.dispose();
     super.dispose();
   }
 
@@ -1204,6 +1208,8 @@ class _MapViewerScreenState extends State<MapViewerScreen>
                 final lng = double.tryParse(row[lngIdx]);
                 if (lat != null && lng != null) {
                   entry.gpsLatLng = LatLng(lat, lng);
+                  entry.interpolatedLatLng = null;
+                  entry.addedToTimeline = true;
                 }
               }
 
@@ -1402,13 +1408,19 @@ class _MapViewerScreenState extends State<MapViewerScreen>
         final exitCode = await process.exitCode;
         debugPrint('[ExifTool Write Batch] exitCode=$exitCode');
         if (exitCode == 0) {
-          setState(() {
-            for (final photo in photos) {
-              if (photo.assignedLatLng != null) {
-                photo.isGpsModified = false;
-              }
+          for (final photo in photos) {
+            if (photo.assignedLatLng != null) {
+              photo.gpsLatLng = photo.assignedLatLng;
+              photo.interpolatedLatLng = null;
+              photo.isGpsModified = false;
+              photo.addedToTimeline = true;
             }
-          });
+          }
+          await _autoInsertGeotaggedPhotoPoints(photos);
+          await _saveCachedPhotoPaths();
+          if (mounted) {
+            setState(() {});
+          }
         }
       }
     } catch (e) {
@@ -1512,11 +1524,11 @@ class _MapViewerScreenState extends State<MapViewerScreen>
     await _batchReadExifWithExifTool(newEntries);
     if (!mounted) return;
 
-    newEntries.sort((a, b) => a.filename.compareTo(b.filename));
+    newEntries.sort(_comparePhotosByDate);
     setState(() {
       _importCurrentStatus = 'Inserting photos into timeline...';
       _photos.addAll(newEntries);
-      _photos.sort((a, b) => a.filename.compareTo(b.filename));
+      _photos.sort(_comparePhotosByDate);
     });
 
     _loadThumbnailsForPhotos(newEntries);
@@ -1894,7 +1906,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
     }
 
     if (!mounted) return;
-    _loadPointsForSelectedDate(); // will call _assignPhotosToTimelineItems
+    _loadPointsForSelectedDate(fitBounds: false); // will call _assignPhotosToTimelineItems
   }
 
   /// Returns the [DateInfo] for the currently selected date, or a placeholder.
@@ -1943,11 +1955,24 @@ class _MapViewerScreenState extends State<MapViewerScreen>
     return points.last.latLng;
   }
 
-  /// Returns photos taken on the currently selected date (or all photos if no date selected).
+  int _comparePhotosByDate(PhotoEntry a, PhotoEntry b) {
+    if (a.dateTaken != null && b.dateTaken != null) {
+      final cmp = a.dateTaken!.compareTo(b.dateTaken!);
+      if (cmp != 0) return cmp;
+    } else if (a.dateTaken != null) {
+      return -1;
+    } else if (b.dateTaken != null) {
+      return 1;
+    }
+    return a.filename.compareTo(b.filename);
+  }
+
+  /// Returns photos taken on the currently selected date (or all photos if no date selected),
+  /// sorted chronologically by date taken.
   List<PhotoEntry> get _currentDatePhotos {
     if (_selectedDate == null) {
       final list = List<PhotoEntry>.from(_photos);
-      list.sort((a, b) => a.filename.compareTo(b.filename));
+      list.sort(_comparePhotosByDate);
       return list;
     }
     final sel = _selectedDate!;
@@ -1957,7 +1982,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
           p.dateTaken!.month == sel.month &&
           p.dateTaken!.day == sel.day;
     }).toList();
-    filtered.sort((a, b) => a.filename.compareTo(b.filename));
+    filtered.sort(_comparePhotosByDate);
     return filtered;
   }
 
@@ -2170,8 +2195,77 @@ class _MapViewerScreenState extends State<MapViewerScreen>
     _focusTimelineForPhoto(photos.first);
   }
 
+  /// Re-reads GPS (and other EXIF) from disk for all currently loaded photos.
+  /// Clears [PhotoEntry.interpolatedLatLng] for any photo where a real GPS tag
+  /// is now found in the file, resolving stale "Interpolated" display after a
+  /// previous geotag session was restored from cache.
+  Future<void> _refreshExifForAllPhotos() async {
+    if (_photos.isEmpty) return;
 
+    if (mounted) {
+      setState(() {
+        _isImportingPhotos = true;
+        _importCurrentStatus = 'Refreshing EXIF from disk...';
+        _importTotalPhotos = _photos.length;
+        _importProcessedPhotos = 0;
+      });
+    }
 
+    try {
+      // Clear stale in-memory GPS so batch reader overwrites cleanly
+      for (final p in _photos) {
+        p.gpsLatLng = null;
+      }
+
+      await _batchReadExifWithExifTool(List.from(_photos));
+
+      // After re-read: if a photo now has gpsLatLng, clear interpolated so the
+      // UI shows "GPS: …" instead of "Interpolated: …"
+      setState(() {
+        for (final p in _photos) {
+          if (p.gpsLatLng != null) {
+            p.interpolatedLatLng = null;
+            p.addedToTimeline = true;
+          }
+        }
+        _photos.sort(_comparePhotosByDate);
+      });
+
+      // Persist the refreshed EXIF data to disk cache immediately
+      await _saveCachedPhotoPaths();
+
+      // Auto-insert any newly found geotagged photo points into timeline
+      await _autoInsertGeotaggedPhotoPoints(
+          _photos.where((p) => p.gpsLatLng != null).toList());
+
+      // Re-assign to timeline so clusters / counts are accurate
+      if (!mounted) return;
+      final appState = context.read<AppStateProvider>();
+      final settings = context.read<SettingsProvider>();
+      final dateInfo = _currentDateInfo(appState);
+      final pts = appState.activePaths[dateInfo.filePath] ?? [];
+      _assignPhotosToTimelineItems(pts, settings.geotagTimezone.toDouble());
+
+      if (mounted) {
+        _MacToastMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('EXIF refreshed from disk for all photos'),
+          backgroundColor: Colors.teal,
+          duration: Duration(seconds: 2),
+        ));
+      }
+    } catch (e) {
+      debugPrint('[RefreshExif] $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isImportingPhotos = false;
+          _importCurrentStatus = '';
+          _importTotalPhotos = 0;
+          _importProcessedPhotos = 0;
+        });
+      }
+    }
+  }
 
   Future<void> _geotagAllInItem(TimelineItem item) async {
     final ungeotagged = (item is TimelinePlace)
@@ -2463,7 +2557,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
             value: 'select_all_in_place',
             child: Row(
               children: [
-                const Icon(Icons.select_all, size: 18, color: Colors.amber),
+                const Icon(Icons.select_all, size: 18),
                 const SizedBox(width: 8),
                 Text(
                   'Select All Images of this ${parentItem is TimelinePlace ? "Place" : "Road Segment"}',
@@ -2478,7 +2572,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
           value: 'geotag_all',
           child: Row(
             children: [
-              const Icon(Icons.pin_drop, size: 18, color: Colors.teal),
+              const Icon(Icons.pin_drop_outlined, size: 18),
               const SizedBox(width: 8),
               Text(selectedCount > 1
                   ? 'Geotag All Selected ($selectedCount)'
@@ -2490,7 +2584,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
           value: 'add_lens',
           child: Row(
             children: [
-              const Icon(Icons.camera_alt, size: 18, color: Colors.deepPurple),
+              const Icon(Icons.camera_alt_outlined, size: 18),
               const SizedBox(width: 8),
               Text(selectedCount > 1
                   ? 'Add Lens Metadata ($selectedCount)'
@@ -2503,11 +2597,15 @@ class _MapViewerScreenState extends State<MapViewerScreen>
           value: 'remove_selected',
           child: Row(
             children: [
-              const Icon(Icons.delete_outline, size: 18, color: Colors.redAccent),
+              Icon(Icons.delete_outline,
+                  size: 18, color: Theme.of(context).colorScheme.error),
               const SizedBox(width: 8),
-              Text(selectedCount > 1
-                  ? 'Remove All Selected ($selectedCount)'
-                  : 'Remove Photo'),
+              Text(
+                selectedCount > 1
+                    ? 'Remove All Selected ($selectedCount)'
+                    : 'Remove Photo',
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
             ],
           ),
         ),
@@ -2522,13 +2620,14 @@ class _MapViewerScreenState extends State<MapViewerScreen>
             ],
           ),
         ),
-        const PopupMenuItem(
+        PopupMenuItem(
           value: 'deselect_all',
           child: Row(
             children: [
-              Icon(Icons.clear_all, size: 18, color: Colors.red),
-              SizedBox(width: 8),
-              Text('Deselect All'),
+              Icon(Icons.clear_all,
+                  size: 18, color: Theme.of(context).colorScheme.onSurfaceVariant),
+              const SizedBox(width: 8),
+              const Text('Deselect All'),
             ],
           ),
         ),
@@ -2554,18 +2653,39 @@ class _MapViewerScreenState extends State<MapViewerScreen>
     });
   }
 
+  void _removePhoto(PhotoEntry photo) {
+    setState(() {
+      _photos.removeWhere((p) => p.file.path == photo.file.path || p == photo);
+      _selectedPhotoSet.removeWhere((p) => p.file.path == photo.file.path || p == photo);
+      if (_selectedPhoto == photo ||
+          (_selectedPhoto != null && _selectedPhoto!.file.path == photo.file.path)) {
+        _selectedPhoto =
+            _selectedPhotoSet.isNotEmpty ? _selectedPhotoSet.first : null;
+      }
+    });
+
+    _saveCachedPhotoPaths();
+
+    final appState = context.read<AppStateProvider>();
+    final settings = context.read<SettingsProvider>();
+    final dateInfo = _currentDateInfo(appState);
+    final pts = appState.activePaths[dateInfo.filePath] ?? [];
+    _assignPhotosToTimelineItems(pts, settings.geotagTimezone.toDouble());
+  }
+
   void _removeSelectedPhotos() {
     final targets = _selectedPhotoSet.isNotEmpty
         ? _selectedPhotoSet.toList()
         : (_selectedPhoto != null ? [_selectedPhoto!] : <PhotoEntry>[]);
     if (targets.isEmpty) return;
 
+    final targetPaths = targets.map((p) => p.file.path).toSet();
+
     setState(() {
-      for (final p in targets) {
-        _photos.remove(p);
-        _selectedPhotoSet.remove(p);
-      }
-      if (_selectedPhoto != null && !_photos.contains(_selectedPhoto)) {
+      _photos.removeWhere((p) => targetPaths.contains(p.file.path));
+      _selectedPhotoSet.removeWhere((p) => targetPaths.contains(p.file.path));
+      if (_selectedPhoto != null &&
+          targetPaths.contains(_selectedPhoto!.file.path)) {
         _selectedPhoto =
             _selectedPhotoSet.isNotEmpty ? _selectedPhotoSet.first : null;
       }
@@ -2597,17 +2717,55 @@ class _MapViewerScreenState extends State<MapViewerScreen>
   }
 
   Future<void> _geotagSelectedPhotos() async {
-    final targets = _selectedPhotoSet.toList();
-    if (targets.isEmpty && _selectedPhoto != null) {
-      targets.add(_selectedPhoto!);
-    }
+    final targets = _selectedPhotoSet.isNotEmpty
+        ? _selectedPhotoSet.toList()
+        : (_selectedPhoto != null ? [_selectedPhoto!] : <PhotoEntry>[]);
     if (targets.isEmpty) return;
 
-    for (final p in targets) {
-      if (p.interpolatedLatLng != null && p.gpsLatLng == null) {
-        await _applyInterpolatedGeotag(p);
+    final photosToTag = targets
+        .where((p) => p.interpolatedLatLng != null && p.gpsLatLng == null)
+        .toList();
+    if (photosToTag.isEmpty) {
+      if (mounted) {
+        _MacToastMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('No selected photos with interpolated GPS to apply'),
+            duration: Duration(seconds: 2),
+          ),
+        );
       }
+      return;
     }
+
+    setState(() {
+      for (final photo in photosToTag) {
+        if (photo.interpolatedLatLng != null) {
+          photo.gpsLatLng = photo.interpolatedLatLng;
+          photo.interpolatedLatLng = null;
+          photo.addedToTimeline = true;
+        }
+      }
+    });
+
+    // Write all new EXIF GPS tags in a single fast batch via ExifTool
+    await _writePhotoGpsToExif(photosToTag);
+
+    if (mounted) {
+      _MacToastMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+              'Applied & saved EXIF geotags for ${photosToTag.length} photo(s)'),
+          backgroundColor: Colors.teal,
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+
+    if (!mounted) return;
+    final appState = context.read<AppStateProvider>();
+    final settings = context.read<SettingsProvider>();
+    final pts = appState.activePaths[_currentDateInfo(appState).filePath] ?? [];
+    _assignPhotosToTimelineItems(pts, settings.geotagTimezone.toDouble());
   }
 
   void _showAddLensDialogForSelectedPhotos() {
@@ -3122,27 +3280,28 @@ class _MapViewerScreenState extends State<MapViewerScreen>
   }
 
   Widget _buildGeotagAllButton(TimelineItem item) {
+    final colorScheme = Theme.of(context).colorScheme;
     return Material(
-      color: Colors.teal,
-      borderRadius: BorderRadius.circular(20),
+      color: colorScheme.primaryContainer,
+      borderRadius: BorderRadius.circular(8),
       elevation: 0,
       child: InkWell(
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(8),
         onTap: () => _geotagAllInItem(item),
         child: Container(
           width: 80,
           height: 38,
           padding: const EdgeInsets.symmetric(horizontal: 4),
-          child: const Row(
+          child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(Icons.pin_drop, size: 14, color: Colors.white),
-              SizedBox(width: 3),
+              Icon(Icons.pin_drop, size: 14, color: colorScheme.onPrimaryContainer),
+              const SizedBox(width: 3),
               Expanded(
                 child: Text(
                   'Geotag All',
                   style: TextStyle(
-                    color: Colors.white,
+                    color: colorScheme.onPrimaryContainer,
                     fontSize: 9.5,
                     fontWeight: FontWeight.bold,
                     height: 1.1,
@@ -3159,28 +3318,29 @@ class _MapViewerScreenState extends State<MapViewerScreen>
   }
 
   Widget _buildModifyGeotagButton(TimelineItem item) {
+    final colorScheme = Theme.of(context).colorScheme;
     return Tooltip(
       message: 'Chỉnh vị trí ảnh cho đúng với đường Timeline',
       child: Material(
-        color: Colors.teal.shade700,
-        borderRadius: BorderRadius.circular(20),
+        color: colorScheme.secondaryContainer,
+        borderRadius: BorderRadius.circular(8),
         elevation: 0,
         child: InkWell(
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(8),
           onTap: () => _modifyGeotagsFromTimelineInItem(item),
           child: Container(
             height: 38,
             padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: const Row(
+            child: Row(
               mainAxisSize: MainAxisSize.min,
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(Icons.edit_location_alt, size: 14, color: Colors.white),
-                SizedBox(width: 3),
+                Icon(Icons.edit_location_alt, size: 14, color: colorScheme.onSecondaryContainer),
+                const SizedBox(width: 3),
                 Text(
                   'Modify Geotag',
                   style: TextStyle(
-                    color: Colors.white,
+                    color: colorScheme.onSecondaryContainer,
                     fontSize: 9.5,
                     fontWeight: FontWeight.bold,
                   ),
@@ -3194,28 +3354,29 @@ class _MapViewerScreenState extends State<MapViewerScreen>
   }
 
   Widget _buildModifyTimelineButton(TimelineItem item) {
+    final colorScheme = Theme.of(context).colorScheme;
     return Tooltip(
       message: 'Chỉnh đường Timeline cho đi qua đúng vị trí chụp ảnh',
       child: Material(
-        color: Colors.indigo.shade600,
-        borderRadius: BorderRadius.circular(20),
+        color: colorScheme.tertiaryContainer,
+        borderRadius: BorderRadius.circular(8),
         elevation: 0,
         child: InkWell(
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(8),
           onTap: () => _modifyTimelineFromPhotosInItem(item),
           child: Container(
             height: 38,
             padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: const Row(
+            child: Row(
               mainAxisSize: MainAxisSize.min,
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(Icons.add_location_alt, size: 14, color: Colors.white),
-                SizedBox(width: 3),
+                Icon(Icons.add_location_alt, size: 14, color: colorScheme.onTertiaryContainer),
+                const SizedBox(width: 3),
                 Text(
                   'Modify Timeline',
                   style: TextStyle(
-                    color: Colors.white,
+                    color: colorScheme.onTertiaryContainer,
                     fontSize: 9.5,
                     fontWeight: FontWeight.bold,
                   ),
@@ -3232,9 +3393,9 @@ class _MapViewerScreenState extends State<MapViewerScreen>
     final colorScheme = Theme.of(context).colorScheme;
     return Material(
       color: colorScheme.surfaceContainerHighest,
-      borderRadius: BorderRadius.circular(20),
+      borderRadius: BorderRadius.circular(8),
       child: InkWell(
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(8),
         onTap: () => setState(() {
           if (isExpanded) {
             _expandedPhotoGrids.remove(itemIndex);
@@ -3246,7 +3407,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
           width: 38,
           height: 38,
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(20),
+            borderRadius: BorderRadius.circular(8),
             border: Border.all(
               color: colorScheme.outlineVariant,
               width: 1,
@@ -3459,6 +3620,8 @@ class _MapViewerScreenState extends State<MapViewerScreen>
       context: context,
       builder: (context) {
         double localJitter = _clusterJitterMeters;
+        double localSpread = _clusterSpreadMeters;
+        bool localUseInterpolation = _clusterUseInterpolation;
         int localMaxClusters = min(_maxClusterGroups, maxPossibleClusters);
         if (localMaxClusters < 1) localMaxClusters = 1;
 
@@ -3560,7 +3723,71 @@ class _MapViewerScreenState extends State<MapViewerScreen>
                     style: const TextStyle(fontSize: 10, color: Colors.grey),
                   ),
                   const SizedBox(height: 16),
-                  // Slider 2: Jitter Radius
+                  // Toggle: Use timeline interpolation
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('Dùng interpolation timeline',
+                                style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600)),
+                            Text(
+                              'OFF: xếp đều quanh vị trí hiện tại',
+                              style: TextStyle(
+                                  fontSize: 10, color: Colors.grey),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Switch(
+                        value: localUseInterpolation,
+                        onChanged: (val) {
+                          setDialogState(() {
+                            localUseInterpolation = val;
+                          });
+                        },
+                      ),
+                    ],
+                  ),
+                  // Spread slider — shown only when interpolation is OFF
+                  if (!localUseInterpolation) ...[
+                    const SizedBox(height: 8),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text('Khoảng cách giữa các cụm:',
+                            style: TextStyle(
+                                fontSize: 12, fontWeight: FontWeight.w600)),
+                        Text('${localSpread.toStringAsFixed(0)} m',
+                            style: const TextStyle(
+                                fontSize: 12,
+                                color: Colors.teal,
+                                fontWeight: FontWeight.bold)),
+                      ],
+                    ),
+                    Slider(
+                      value: localSpread.clamp(0, 500),
+                      min: 0.0,
+                      max: 500.0,
+                      divisions: 50,
+                      label: '${localSpread.toStringAsFixed(0)}m',
+                      onChanged: (val) {
+                        setDialogState(() {
+                          localSpread = val;
+                        });
+                      },
+                    ),
+                    const Text(
+                      '* Các cụm được xếp đều trên vòng tròn bán kính trên quanh vị trí hiện tại.',
+                      style: TextStyle(fontSize: 10, color: Colors.grey),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  const SizedBox(height: 8),
+                  // Slider: Jitter Radius
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
@@ -3603,10 +3830,18 @@ class _MapViewerScreenState extends State<MapViewerScreen>
                   onPressed: () {
                     setState(() {
                       _clusterJitterMeters = localJitter;
+                      _clusterSpreadMeters = localSpread;
+                      _clusterUseInterpolation = localUseInterpolation;
                       _maxClusterGroups = localMaxClusters;
                     });
                     Navigator.pop(context);
-                    _executeClusterPhotos(baseLatLng!, localJitter, localMaxClusters);
+                    _executeClusterPhotos(
+                      baseLatLng!,
+                      localJitter,
+                      localMaxClusters,
+                      useInterpolation: localUseInterpolation,
+                      spreadMeters: localSpread,
+                    );
                   },
                   child: const Text('Cluster'),
                 ),
@@ -3619,7 +3854,12 @@ class _MapViewerScreenState extends State<MapViewerScreen>
   }
 
   void _executeClusterPhotos(
-      LatLng baseLatLng, double jitterMeters, int maxClusters) {
+      LatLng baseLatLng,
+      double jitterMeters,
+      int maxClusters, {
+      bool useInterpolation = true,
+      double spreadMeters = 50.0,
+      }) {
     if (_selectedPhotoSet.isEmpty) return;
 
     final appState = context.read<AppStateProvider>();
@@ -3685,7 +3925,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
             .map((p) => p.dateTaken!)
             .toList();
 
-        if (validDates.isNotEmpty) {
+        if (useInterpolation && validDates.isNotEmpty) {
           final int avgEpoch = (validDates
                       .map((d) => d.millisecondsSinceEpoch)
                       .reduce((a, b) => a + b) /
@@ -3703,8 +3943,20 @@ class _MapViewerScreenState extends State<MapViewerScreen>
           }
         }
 
-        // If no timeline interpolated point, check if any photos in group have existing assigned locations
-        if (groupCenter == baseLatLng) {
+        // If interpolation is OFF or failed, spread clusters evenly in a circle around baseLatLng
+        if (groupCenter == baseLatLng && photoGroups.length > 1) {
+          // Arrange cluster gIdx evenly on a circle of radius spreadMeters
+          final double spreadDeg = spreadMeters / 111320.0;
+          final double angle = (2 * pi * gIdx) / photoGroups.length;
+          groupCenter = LatLng(
+            baseLatLng.latitude + spreadDeg * cos(angle),
+            baseLatLng.longitude +
+                spreadDeg * sin(angle) / cos(baseLatLng.latitude * pi / 180),
+          );
+        }
+
+        // Fallback: if any photos already have assigned locations, average them
+        if (groupCenter == baseLatLng && photoGroups.length == 1) {
           final existingLocs = group
               .where((p) => p.assignedLatLng != null)
               .map((p) => p.assignedLatLng!)
@@ -7081,7 +7333,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
             ),
             child: ClipOval(
               child: Image.file(
-                photo.file,
+                photo.thumbnailFile ?? photo.file,
                 fit: BoxFit.cover,
                 cacheWidth: 120,
                 errorBuilder: (_, __, ___) => Container(
@@ -7479,6 +7731,8 @@ class _MapViewerScreenState extends State<MapViewerScreen>
                                       await _loadPhotosFromFiles(
                                           [File(folderPath)]);
                                     }
+                                  } else if (value == 'refresh_exif') {
+                                    await _refreshExifForAllPhotos();
                                   } else if (value == 'clear_photos') {
                                     setState(() {
                                       _photos.clear();
@@ -7525,6 +7779,17 @@ class _MapViewerScreenState extends State<MapViewerScreen>
                                   ),
                                   if (_photos.isNotEmpty) ...[
                                     const PopupMenuDivider(),
+                                    const PopupMenuItem(
+                                      value: 'refresh_exif',
+                                      child: Row(
+                                        children: [
+                                          Icon(Icons.refresh,
+                                              size: 18),
+                                          SizedBox(width: 8),
+                                          Text('Refresh EXIF from Disk'),
+                                        ],
+                                      ),
+                                    ),
                                     const PopupMenuItem(
                                       value: 'clear_photos',
                                       child: Row(
@@ -8014,16 +8279,17 @@ class _MapViewerScreenState extends State<MapViewerScreen>
                 ),
                 const Spacer(),
                 if (_selectedPhotoSet.length > 1) ...[
-                  FilledButton.icon(
+                  FilledButton.tonalIcon(
                     onPressed: _clusterSelectedPhotos,
                     icon: const Icon(Icons.pin_drop, size: 14),
                     label: Text('Cluster (${_selectedPhotoSet.length})',
-                        style: const TextStyle(fontSize: 12)),
+                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
                     style: FilledButton.styleFrom(
-                      backgroundColor: Colors.teal.shade700,
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 4),
+                          horizontal: 10, vertical: 4),
                       visualDensity: VisualDensity.compact,
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8)),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -8046,14 +8312,17 @@ class _MapViewerScreenState extends State<MapViewerScreen>
                         );
                       }
                     },
-                    icon: const Icon(Icons.save, size: 16),
+                    icon: const Icon(Icons.save_outlined, size: 14),
                     label:
-                        const Text('Save All', style: TextStyle(fontSize: 12)),
+                        const Text('Save All', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
                     style: FilledButton.styleFrom(
-                      backgroundColor: Colors.orange,
+                      backgroundColor: Theme.of(context).colorScheme.primary,
+                      foregroundColor: Theme.of(context).colorScheme.onPrimary,
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 4),
+                          horizontal: 10, vertical: 4),
                       visualDensity: VisualDensity.compact,
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8)),
                     ),
                   ),
                 IconButton(
@@ -8088,6 +8357,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
                 },
               ),
               child: ListView.builder(
+                controller: _filmstripScrollController,
                 physics: const BouncingScrollPhysics(
                     parent: AlwaysScrollableScrollPhysics()),
                 scrollDirection: Axis.horizontal,
@@ -8136,7 +8406,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
                           ClipRRect(
                             borderRadius: BorderRadius.circular(5),
                             child: Image.file(
-                              photo.file,
+                              photo.thumbnailFile ?? photo.file,
                               width: double.infinity,
                               height: double.infinity,
                               fit: BoxFit.cover,
@@ -8217,10 +8487,69 @@ class _MapViewerScreenState extends State<MapViewerScreen>
             ),
           ),
 
-          // Selected photo action bar
+          // Minimap & Scrubber track
+          if (_currentDatePhotos.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 2, 12, 4),
+              child: _FilmstripMinimap(
+                controller: _filmstripScrollController,
+                photos: _currentDatePhotos,
+                selectedPhoto: _selectedPhoto,
+                onPhotoTap: (photo) {
+                  setState(() {
+                    _selectedPhoto = photo;
+                  });
+                  if (photo.gpsLatLng != null) {
+                    _animatedMapMove(
+                      photo.gpsLatLng!,
+                      _mapController.camera.zoom > 12.0
+                          ? _mapController.camera.zoom
+                          : 15.0,
+                    );
+                  }
+                },
+              ),
+            ),
+
+          // Selected photo action bar (always visible, placeholder when unselected)
           if (_selectedPhoto != null)
             _buildSelectedPhotoActions(
-                context, appState, currentDateInfo, settings),
+                context, appState, currentDateInfo, settings)
+          else
+            _buildNoPhotoSelectedPlaceholder(context),
+        ],
+      ),
+    );
+  }
+
+  // ── No photo selected placeholder ─────────────────────────────────────────
+  Widget _buildNoPhotoSelectedPlaceholder(BuildContext context) {
+    return Container(
+      constraints: const BoxConstraints(minHeight: 68),
+      color: Theme.of(context)
+          .colorScheme
+          .surfaceContainerHighest
+          .withValues(alpha: 0.6),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      child: Row(
+        children: [
+          Icon(Icons.touch_app_outlined,
+              size: 20,
+              color: Theme.of(context)
+                  .colorScheme
+                  .onSurfaceVariant
+                  .withValues(alpha: 0.6)),
+          const SizedBox(width: 10),
+          Text(
+            'Select a photo from the strip above to view EXIF details, lens metadata, and geotag actions',
+            style: TextStyle(
+              fontSize: 12,
+              color: Theme.of(context)
+                  .colorScheme
+                  .onSurfaceVariant
+                  .withValues(alpha: 0.8),
+            ),
+          ),
         ],
       ),
     );
@@ -8234,9 +8563,16 @@ class _MapViewerScreenState extends State<MapViewerScreen>
       SettingsProvider settings) {
     final photo = _selectedPhoto!;
     final offset = settings.geotagTimezone;
+    final selectedTargets = (_selectedPhotoSet.contains(photo) && _selectedPhotoSet.length > 1)
+        ? _selectedPhotoSet.toList()
+        : [photo];
+    final photosToSave = selectedTargets.where((p) =>
+        p.assignedLatLng != null &&
+        (p.isGpsModified || !p.addedToTimeline || p.gpsLatLng == null)).toList();
     return Container(
+      constraints: const BoxConstraints(minHeight: 68),
       color: Theme.of(context).colorScheme.surfaceContainerHighest,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
       child: Row(
         children: [
           // Thumbnail
@@ -8261,35 +8597,36 @@ class _MapViewerScreenState extends State<MapViewerScreen>
             flex: 4,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(photo.filename,
                     style: const TextStyle(
-                        fontWeight: FontWeight.bold, fontSize: 13),
+                        fontWeight: FontWeight.bold, fontSize: 12.5, height: 1.2),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis),
                 if (photo.dateTaken != null)
                   Text(
                     DateFormat('yyyy-MM-dd HH:mm:ss').format(photo.dateTaken!
                         .add(Duration(minutes: (offset * 60).toInt()))),
-                    style: const TextStyle(fontSize: 11, color: Colors.grey),
+                    style: const TextStyle(fontSize: 10.5, color: Colors.grey, height: 1.2),
                   ),
                 if (photo.gpsLatLng != null)
                   Text(
                     'GPS: ${photo.gpsLatLng!.latitude.toStringAsFixed(5)}, '
                     '${photo.gpsLatLng!.longitude.toStringAsFixed(5)}',
                     style:
-                        const TextStyle(fontSize: 11, color: Colors.blueAccent),
+                        const TextStyle(fontSize: 10.5, color: Colors.blueAccent, height: 1.2),
                   )
                 else if (photo.interpolatedLatLng != null)
                   Text(
                     'Interpolated: ${photo.interpolatedLatLng!.latitude.toStringAsFixed(5)}, '
                     '${photo.interpolatedLatLng!.longitude.toStringAsFixed(5)}',
-                    style: TextStyle(fontSize: 11, color: Colors.teal.shade400),
+                    style: TextStyle(fontSize: 10.5, color: Colors.teal.shade400, height: 1.2),
                   )
                 else
                   const Text('No GPS in EXIF',
-                      style: TextStyle(fontSize: 11, color: Colors.orange)),
+                      style: TextStyle(fontSize: 10.5, color: Colors.orange, height: 1.2)),
               ],
             ),
           ),
@@ -8306,6 +8643,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
             flex: 5,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
               mainAxisSize: MainAxisSize.min,
               children: [
                 Row(
@@ -8358,103 +8696,86 @@ class _MapViewerScreenState extends State<MapViewerScreen>
           ),
           const SizedBox(width: 12),
           // Actions
-          if (photo.gpsLatLng != null && !photo.addedToTimeline)
+          if (photosToSave.isNotEmpty)
             FilledButton.icon(
               onPressed: () async {
-                await _addPhotoGpsToTimeline(photo);
-                await _writePhotoGpsToExif([photo]);
+                await _writePhotoGpsToExif(photosToSave);
                 if (context.mounted) {
                   _MacToastMessenger.of(context).showSnackBar(
                     SnackBar(
                       content: Text(
-                          'Added to timeline & EXIF saved for "${photo.filename}"'),
+                        photosToSave.length > 1
+                            ? 'Saved EXIF & updated timeline for ${photosToSave.length} photo(s)'
+                            : 'Saved EXIF & updated timeline for "${photosToSave.first.filename}"',
+                      ),
                       backgroundColor: Colors.green.shade700,
                       duration: const Duration(seconds: 2),
                     ),
                   );
                 }
               },
-              icon: const Icon(Icons.save_as, size: 16),
-              label: const Text('Save'),
+              icon: const Icon(Icons.save_outlined, size: 16),
+              label: Text(photosToSave.length > 1 ? 'Save (${photosToSave.length})' : 'Save'),
               style: FilledButton.styleFrom(
-                backgroundColor: Colors.indigo,
+                backgroundColor: Theme.of(context).colorScheme.primary,
+                foregroundColor: Theme.of(context).colorScheme.onPrimary,
                 padding:
                     const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                textStyle: const TextStyle(fontSize: 12),
-              ),
-            )
-          else if (photo.gpsLatLng == null && photo.interpolatedLatLng != null)
-            FilledButton.icon(
-              onPressed: () async {
-                await _applyInterpolatedGeotag(photo);
-                await _writePhotoGpsToExif([photo]);
-                if (context.mounted) {
-                  _MacToastMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                          'Geotag applied & EXIF saved for "${photo.filename}"'),
-                      backgroundColor: Colors.green.shade700,
-                      duration: const Duration(seconds: 2),
-                    ),
-                  );
-                }
-              },
-              icon: const Icon(Icons.save_as, size: 16),
-              label: const Text('Save'),
-              style: FilledButton.styleFrom(
-                backgroundColor: Colors.teal,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                textStyle: const TextStyle(fontSize: 12),
+                textStyle:
+                    const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
               ),
             )
           else if (photo.addedToTimeline)
-            Chip(
-              label: const Text('Added ✓',
-                  style: TextStyle(fontSize: 11, color: Colors.white)),
-              backgroundColor: Colors.green.shade600,
-              padding: const EdgeInsets.symmetric(horizontal: 4),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: Colors.green.shade700.withValues(alpha: 0.15),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.green.shade600, width: 1),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.check_circle_outline,
+                      size: 14, color: Colors.green.shade600),
+                  const SizedBox(width: 4),
+                  Text(
+                    'Added ✓',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.green.shade600,
+                    ),
+                  ),
+                ],
+              ),
             ),
           const SizedBox(width: 8),
+          // Utility action icons toolbar (uniform icon button cluster)
           if (photo.assignedLatLng != null) ...[
             IconButton(
               onPressed: () => _animatedMapMove(photo.assignedLatLng!, 16),
               icon: const Icon(Icons.center_focus_strong, size: 18),
-              tooltip: 'Navigate to location',
+              tooltip: 'Focus on map',
               visualDensity: VisualDensity.compact,
             ),
-            OutlinedButton.icon(
+            IconButton(
               onPressed: () {
                 if (Platform.isWindows) {
                   Process.run('start', ['', photo.file.path], runInShell: true);
                 }
               },
-              icon: const Icon(Icons.open_in_new, size: 16),
-              label: const Text('Open', style: TextStyle(fontSize: 12)),
+              icon: const Icon(Icons.open_in_new, size: 18),
+              tooltip: 'Open in default viewer',
+              visualDensity: VisualDensity.compact,
             ),
           ],
-          if (_selectedPhotoSet.length > 1) ...[
-            const SizedBox(width: 8),
-            FilledButton.icon(
-              onPressed: _clusterSelectedPhotos,
-              icon: const Icon(Icons.pin_drop, size: 16),
-              label: const Text('Cluster Selected',
-                  style: TextStyle(fontSize: 12)),
-              style: FilledButton.styleFrom(
-                backgroundColor: Colors.teal.shade700,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              ),
-            ),
-          ],
-          const SizedBox(width: 4),
           IconButton(
-            icon: const Icon(Icons.close, size: 18),
-            onPressed: () => setState(() {
-              _photos.remove(photo);
-              _selectedPhoto = null;
-            }),
-            tooltip: 'Remove photo',
+            icon: Icon(Icons.delete_outline,
+                size: 18, color: Colors.red.shade400),
+            onPressed: () => _removePhoto(photo),
+            tooltip: 'Remove photo from list',
+            visualDensity: VisualDensity.compact,
           ),
         ],
       ),
@@ -9457,20 +9778,24 @@ class _MapViewerScreenState extends State<MapViewerScreen>
           enabled: itemPhotos.isNotEmpty,
           child: Row(
             children: [
-              const Icon(Icons.select_all, size: 18, color: Colors.amber),
+              const Icon(Icons.select_all, size: 18),
               const SizedBox(width: 8),
               Text('Select All Images of this $photoLabel (${itemPhotos.length})'),
             ],
           ),
         ),
         const PopupMenuDivider(),
-        const PopupMenuItem(
+        PopupMenuItem(
           value: 'delete_place',
           child: Row(
             children: [
-              Icon(Icons.delete_outline, size: 18, color: Colors.red),
-              SizedBox(width: 8),
-              Text('Delete Place (Merge Paths)'),
+              Icon(Icons.delete_outline,
+                  size: 18, color: Theme.of(context).colorScheme.error),
+              const SizedBox(width: 8),
+              Text(
+                'Delete Place (Merge Paths)',
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
             ],
           ),
         ),
@@ -9504,7 +9829,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
           value: 'add_place',
           child: Row(
             children: [
-              Icon(Icons.add_location_alt, size: 18, color: Colors.deepOrange),
+              Icon(Icons.add_location_alt_outlined, size: 18),
               SizedBox(width: 8),
               Text('Add Place (Separation)'),
             ],
@@ -9515,7 +9840,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
             value: 'undo_snap',
             child: Row(
               children: [
-                Icon(Icons.undo, size: 18, color: Colors.blue),
+                Icon(Icons.undo, size: 18),
                 SizedBox(width: 8),
                 Text('Undo Edit (Session)'),
               ],
@@ -9535,7 +9860,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
           value: 'add_favorite',
           child: Row(
             children: [
-              Icon(Icons.star_border, size: 18, color: Colors.amber),
+              Icon(Icons.star_border, size: 18),
               SizedBox(width: 8),
               Text('Add to Favorite Roads'),
             ],
@@ -9545,7 +9870,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
           value: 'snap_favorite',
           child: Row(
             children: [
-              Icon(Icons.star, size: 18, color: Colors.amber),
+              Icon(Icons.star_outline, size: 18),
               SizedBox(width: 8),
               Text('Snap to Favorite Road...'),
             ],
@@ -9555,7 +9880,7 @@ class _MapViewerScreenState extends State<MapViewerScreen>
           value: 'restore_original',
           child: Row(
             children: [
-              Icon(Icons.restore, size: 18, color: Colors.orange),
+              Icon(Icons.restore, size: 18),
               SizedBox(width: 8),
               Text('Restore to Original State'),
             ],
@@ -11656,9 +11981,9 @@ class _CustomCalendarDialogState extends State<CustomCalendarDialog> {
 
                 if (dayInfo != null && dayInfo.filePath.isNotEmpty) {
                   if (dayInfo.state == 'edited' || dayInfo.state == 'snapped') {
-                    // Edit rồi -> Màu shade50 (tím nhạt)
-                    cellColor = Colors.purple.shade50;
-                    textColor = Colors.purple.shade900;
+                    // Edit rồi -> Màu shade50 (xanh dương nhạt)
+                    cellColor = Colors.blue.shade50;
+                    textColor = Colors.blue.shade900;
                   } else {
                     // Chưa edit (có timeline data) -> Màu trắng
                     cellColor = Colors.white;
@@ -11748,7 +12073,7 @@ class _CustomCalendarDialogState extends State<CustomCalendarDialog> {
                               height: 4.5,
                               decoration: BoxDecoration(
                                 color:
-                                    isSelected ? Colors.white : Colors.purple,
+                                    isSelected ? Colors.white : const Color(0xFF0D47A1),
                                 shape: BoxShape.circle,
                               ),
                             )
@@ -12662,9 +12987,9 @@ class _CustomCalendarInlineState extends State<CustomCalendarInline> {
 
               if (dayInfo != null && dayInfo.filePath.isNotEmpty) {
                 if (dayInfo.state == 'edited' || dayInfo.state == 'snapped') {
-                  // Edit rồi -> Màu shade50 (tím nhạt)
-                  cellColor = Colors.purple.shade50;
-                  textColor = Colors.purple.shade900;
+                  // Edit rồi -> Màu shade50 (xanh dương nhạt)
+                  cellColor = Colors.blue.shade50;
+                  textColor = Colors.blue.shade900;
                 } else {
                   // Chưa edit (có timeline data) -> Màu trắng
                   cellColor = Colors.white;
@@ -12753,7 +13078,7 @@ class _CustomCalendarInlineState extends State<CustomCalendarInline> {
                             width: 4.5,
                             height: 4.5,
                             decoration: BoxDecoration(
-                              color: isSelected ? Colors.white : Colors.purple,
+                              color: isSelected ? Colors.white : const Color(0xFF0D47A1),
                               shape: BoxShape.circle,
                             ),
                           )
@@ -13120,4 +13445,345 @@ class _PlaceNameBadgeState extends State<_PlaceNameBadge> {
     );
   }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Filmstrip Minimap & Scrubber (VS Code style overview track)
+// ─────────────────────────────────────────────────────────────────────────────
+class _FilmstripMinimap extends StatefulWidget {
+  final ScrollController controller;
+  final List<PhotoEntry> photos;
+  final PhotoEntry? selectedPhoto;
+  final ValueChanged<PhotoEntry>? onPhotoTap;
+
+  const _FilmstripMinimap({
+    required this.controller,
+    required this.photos,
+    this.selectedPhoto,
+    this.onPhotoTap,
+  });
+
+  @override
+  State<_FilmstripMinimap> createState() => _FilmstripMinimapState();
+}
+
+class _FilmstripMinimapState extends State<_FilmstripMinimap> {
+  bool _isDragging = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_onScrollUpdated);
+  }
+
+  @override
+  void didUpdateWidget(covariant _FilmstripMinimap oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onScrollUpdated);
+      widget.controller.addListener(_onScrollUpdated);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onScrollUpdated);
+    super.dispose();
+  }
+
+  void _onScrollUpdated() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  double _computeThumbWidth(double trackWidth) {
+    if (!widget.controller.hasClients) return trackWidth;
+    final pos = widget.controller.position;
+    if (pos.maxScrollExtent <= 0) return trackWidth;
+    final total = pos.maxScrollExtent + pos.viewportDimension;
+    final ratio = (pos.viewportDimension / total).clamp(0.04, 1.0);
+    return (trackWidth * ratio).clamp(20.0, trackWidth);
+  }
+
+  void _scrollToLocalX(double localX, double trackWidth, {bool animate = false}) {
+    if (!widget.controller.hasClients) return;
+    final pos = widget.controller.position;
+    if (pos.maxScrollExtent <= 0) return;
+
+    final thumbW = _computeThumbWidth(trackWidth);
+    final usableTrack = trackWidth - thumbW;
+    final clampedX = localX.clamp(0.0, trackWidth);
+
+    double scrollRatio;
+    if (usableTrack <= 0) {
+      scrollRatio = 0.0;
+    } else {
+      scrollRatio = ((clampedX - thumbW / 2) / usableTrack).clamp(0.0, 1.0);
+    }
+
+    final targetOffset = scrollRatio * pos.maxScrollExtent;
+
+    if (animate) {
+      widget.controller.animateTo(
+        targetOffset,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOutCubic,
+      );
+    } else {
+      widget.controller.jumpTo(targetOffset);
+    }
+  }
+
+  void _handleTap(Offset localPosition, double trackWidth) {
+    if (trackWidth <= 0 || widget.photos.isEmpty) return;
+    final clampedX = localPosition.dx.clamp(0.0, trackWidth);
+    final ratio = clampedX / trackWidth;
+    final photoIndex =
+        (ratio * widget.photos.length).floor().clamp(0, widget.photos.length - 1);
+
+    if (widget.onPhotoTap != null) {
+      widget.onPhotoTap!(widget.photos[photoIndex]);
+    }
+
+    _scrollToLocalX(clampedX, trackWidth, animate: true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.photos.isEmpty) return const SizedBox.shrink();
+
+    final missingCount = widget.photos
+        .where((p) =>
+            !p.hasLensInfo ||
+            (p.gpsLatLng == null && !p.isGpsModified) ||
+            p.assignedLatLng == null)
+        .length;
+
+    return Tooltip(
+      message: missingCount > 0
+          ? '$missingCount photo${missingCount > 1 ? 's' : ''} with issue (missing Lens / GPS) · Click or drag to jump'
+          : 'All photos complete · Click or drag to jump',
+      waitDuration: const Duration(milliseconds: 400),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final trackWidth = constraints.maxWidth;
+
+          return MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: (details) {
+                _handleTap(details.localPosition, trackWidth);
+              },
+              onHorizontalDragStart: (details) {
+                setState(() => _isDragging = true);
+                _scrollToLocalX(details.localPosition.dx, trackWidth, animate: false);
+              },
+              onHorizontalDragUpdate: (details) {
+                _scrollToLocalX(details.localPosition.dx, trackWidth, animate: false);
+              },
+              onHorizontalDragEnd: (_) {
+                setState(() => _isDragging = false);
+              },
+              onHorizontalDragCancel: () {
+                setState(() => _isDragging = false);
+              },
+              child: Container(
+                height: 16,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(3),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(3),
+                  child: CustomPaint(
+                    size: Size(trackWidth, 16),
+                    painter: _FilmstripMinimapPainter(
+                      photos: widget.photos,
+                      controller: widget.controller,
+                      selectedPhoto: widget.selectedPhoto,
+                      isDragging: _isDragging,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _FilmstripMinimapPainter extends CustomPainter {
+  final List<PhotoEntry> photos;
+  final ScrollController controller;
+  final PhotoEntry? selectedPhoto;
+  final bool isDragging;
+
+  _FilmstripMinimapPainter({
+    required this.photos,
+    required this.controller,
+    this.selectedPhoto,
+    this.isDragging = false,
+  });
+
+  bool _isPhotoMissing(PhotoEntry p) {
+    return !p.hasLensInfo ||
+        (p.gpsLatLng == null && !p.isGpsModified) ||
+        p.assignedLatLng == null;
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (photos.isEmpty || size.width <= 0) return;
+
+    final n = photos.length;
+    final itemW = size.width / n;
+
+    final normalPaint = Paint()
+      ..color = const Color(0xFF43A047) // vivid solid green
+      ..style = PaintingStyle.fill;
+
+    final modifiedPaint = Paint()
+      ..color = const Color(0xFFFF9800) // amber / orange for modified
+      ..style = PaintingStyle.fill;
+
+    final missingPaint = Paint()
+      ..color = const Color(0xFFFF1744) // bright vivid red accent
+      ..style = PaintingStyle.fill;
+
+    // PASS 1: Fill entire track with seamless green base (completely eliminates vertical dark line artifacts)
+    canvas.drawRect(Rect.fromLTWH(0, 0, size.width, size.height), normalPaint);
+
+    // PASS 2: Overlay modified photos (merge contiguous runs to completely eliminate vertical seam lines)
+    int? modStart;
+    for (int i = 0; i < n; i++) {
+      final p = photos[i];
+      final isMod = p.isGpsModified && !_isPhotoMissing(p);
+      if (isMod) {
+        modStart ??= i;
+      } else if (modStart != null) {
+        final rawX1 = modStart * itemW;
+        final rawX2 = i * itemW;
+        final width = rawX2 - rawX1;
+        final double x1, x2;
+        if (width < 3.0) {
+          final mid = (rawX1 + rawX2) / 2;
+          x1 = (mid - 1.5).clamp(0.0, size.width);
+          x2 = (mid + 1.5).clamp(0.0, size.width);
+        } else {
+          x1 = rawX1;
+          x2 = (rawX2 + 0.5).clamp(0.0, size.width);
+        }
+        canvas.drawRect(Rect.fromLTRB(x1, 0, x2, size.height), modifiedPaint);
+        modStart = null;
+      }
+    }
+    if (modStart != null) {
+      final rawX1 = modStart * itemW;
+      final rawX2 = size.width;
+      final width = rawX2 - rawX1;
+      final double x1, x2;
+      if (width < 3.0) {
+        final mid = (rawX1 + rawX2) / 2;
+        x1 = (mid - 1.5).clamp(0.0, size.width);
+        x2 = (mid + 1.5).clamp(0.0, size.width);
+      } else {
+        x1 = rawX1;
+        x2 = size.width;
+      }
+      canvas.drawRect(Rect.fromLTRB(x1, 0, x2, size.height), modifiedPaint);
+    }
+
+    // PASS 3: Overlay RED indicators for photos missing Lens info OR missing Geotag/Position
+    // Draw on top with expanded width (at least 12px wide) and merge contiguous runs
+    int? missStart;
+    for (int i = 0; i < n; i++) {
+      final p = photos[i];
+      final isMiss = _isPhotoMissing(p);
+      if (isMiss) {
+        missStart ??= i;
+      } else if (missStart != null) {
+        final startCenter = (missStart + 0.5) * itemW;
+        final endCenter = ((i - 1) + 0.5) * itemW;
+        final halfW = max(itemW * 2.0, 6.0); // At least 12px wide
+        final x1 = (startCenter - halfW).clamp(0.0, size.width);
+        final x2 = (endCenter + halfW).clamp(0.0, size.width);
+        canvas.drawRect(Rect.fromLTRB(x1, 0, x2, size.height), missingPaint);
+        missStart = null;
+      }
+    }
+    if (missStart != null) {
+      final startCenter = (missStart + 0.5) * itemW;
+      final endCenter = ((n - 1) + 0.5) * itemW;
+      final halfW = max(itemW * 2.0, 6.0);
+      final x1 = (startCenter - halfW).clamp(0.0, size.width);
+      final x2 = (endCenter + halfW).clamp(0.0, size.width);
+      canvas.drawRect(Rect.fromLTRB(x1, 0, x2, size.height), missingPaint);
+    }
+
+    // PASS 4: Indicator for selected photo
+    if (selectedPhoto != null) {
+      final selIdx = photos.indexOf(selectedPhoto!);
+      if (selIdx != -1) {
+        final centerX = (selIdx + 0.5) * itemW;
+        final halfW = max(itemW / 2, 2.0);
+        final x1 = (centerX - halfW).clamp(0.0, size.width);
+        final x2 = (centerX + halfW).clamp(0.0, size.width);
+
+        final selPaint = Paint()
+          ..color = Colors.white
+          ..style = PaintingStyle.fill;
+        canvas.drawRect(Rect.fromLTRB(x1, 0, x2, size.height), selPaint);
+      }
+    }
+
+    // PASS 5: Viewport Slider Thumb
+    if (controller.hasClients) {
+      final pos = controller.position;
+      final maxScroll = pos.maxScrollExtent;
+      final viewportDim = pos.viewportDimension;
+
+      if (maxScroll <= 0) {
+        final thumbRect = RRect.fromRectAndRadius(
+          Rect.fromLTWH(0, 0, size.width, size.height),
+          const Radius.circular(3),
+        );
+        final fillPaint = Paint()
+          ..color = Colors.white.withValues(alpha: 0.18)
+          ..style = PaintingStyle.fill;
+        canvas.drawRRect(thumbRect, fillPaint);
+      } else {
+        final totalScrollable = maxScroll + viewportDim;
+        final viewportRatio = (viewportDim / totalScrollable).clamp(0.04, 1.0);
+        final thumbWidth = (size.width * viewportRatio).clamp(20.0, size.width);
+
+        final scrollRatio = (pos.pixels / maxScroll).clamp(0.0, 1.0);
+        final thumbX = scrollRatio * (size.width - thumbWidth);
+
+        final thumbRect = RRect.fromRectAndRadius(
+          Rect.fromLTWH(thumbX, 0, thumbWidth, size.height),
+          const Radius.circular(3),
+        );
+
+        final fillPaint = Paint()
+          ..color = Colors.white.withValues(alpha: isDragging ? 0.35 : 0.22)
+          ..style = PaintingStyle.fill;
+        canvas.drawRRect(thumbRect, fillPaint);
+
+        final borderPaint = Paint()
+          ..color = Colors.white.withValues(alpha: isDragging ? 0.9 : 0.6)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.2;
+        canvas.drawRRect(thumbRect, borderPaint);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _FilmstripMinimapPainter oldDelegate) {
+    return true;
+  }
+}
+
 

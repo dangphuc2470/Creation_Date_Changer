@@ -1221,7 +1221,22 @@ class _GeotagScreenState extends State<GeotagScreen> {
               FilledButton.icon(
                 onPressed: isBusy || provider.items.isEmpty
                     ? null
-                    : () => context.read<GeotagProvider>().applyChanges(),
+                    : () async {
+                        final geoProvider = context.read<GeotagProvider>();
+                        final needsPin = geoProvider.items.any(
+                          (item) =>
+                              item.isChecked &&
+                              (item.location == null || item.isError),
+                        );
+                        if (needsPin) {
+                          final center = _mapController.camera.center;
+                          geoProvider.setCurrentLocationOverride(
+                            center.latitude,
+                            center.longitude,
+                          );
+                        }
+                        await geoProvider.applyChanges();
+                      },
                 icon: provider.isProcessing
                     ? const SizedBox(
                         width: 20,
