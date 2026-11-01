@@ -8,8 +8,29 @@ import 'package:provider/provider.dart';
 import '../providers/app_state_provider.dart';
 import '../providers/change_filename_provider.dart';
 
-class ChangeFilenameScreen extends StatelessWidget {
+class ChangeFilenameScreen extends StatefulWidget {
   const ChangeFilenameScreen({super.key});
+
+  @override
+  State<ChangeFilenameScreen> createState() => _ChangeFilenameScreenState();
+}
+
+class _ChangeFilenameScreenState extends State<ChangeFilenameScreen> {
+  late final TextEditingController _templateController;
+
+  @override
+  void initState() {
+    super.initState();
+    _templateController = TextEditingController(
+      text: context.read<ChangeFilenameProvider>().formatMask,
+    );
+  }
+
+  @override
+  void dispose() {
+    _templateController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -37,6 +58,12 @@ class ChangeFilenameScreen extends StatelessWidget {
 
   Widget _buildHeader(BuildContext context) {
     final provider = context.watch<ChangeFilenameProvider>();
+
+    // Keep text controller in sync if formatMask is changed externally
+    if (_templateController.text != provider.formatMask) {
+      _templateController.text = provider.formatMask;
+    }
+
     return Card(
       elevation: 2,
       child: Padding(
@@ -46,15 +73,17 @@ class ChangeFilenameScreen extends StatelessWidget {
           children: [
             Text('Change Filename', style: Theme.of(context).textTheme.titleLarge),
             const SizedBox(height: 8),
-            Text('Rename files based on creation, modified or Exif date.',
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: Colors.grey[600])),
+            Text(
+              'Rename files based on creation, modified or EXIF Date Taken.',
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: Colors.grey[600]),
+            ),
             const SizedBox(height: 16),
             Row(
               children: [
                 Expanded(
                   flex: 2,
                   child: TextFormField(
-                    initialValue: provider.formatMask,
+                    controller: _templateController,
                     decoration: const InputDecoration(
                       labelText: 'Format Template',
                       hintText: 'e.g. IMG_<yyyyMMdd_HHmmss>_[nnnn]',
@@ -69,7 +98,8 @@ class ChangeFilenameScreen extends StatelessWidget {
                 const SizedBox(width: 16),
                 Expanded(
                   child: DropdownButtonFormField<DateSource>(
-                    initialValue: provider.selectedSource,
+                    isExpanded: true,
+                    value: provider.selectedSource,
                     decoration: const InputDecoration(
                       labelText: 'Date Source',
                       border: OutlineInputBorder(),
@@ -77,7 +107,7 @@ class ChangeFilenameScreen extends StatelessWidget {
                     items: const [
                       DropdownMenuItem(value: DateSource.creation, child: Text('Creation Date')),
                       DropdownMenuItem(value: DateSource.modified, child: Text('Modified Date')),
-                      DropdownMenuItem(value: DateSource.taken, child: Text('Date Taken (Exif)')),
+                      DropdownMenuItem(value: DateSource.taken, child: Text('Date Taken (EXIF)')),
                     ],
                     onChanged: (val) {
                       if (val != null) {
@@ -103,6 +133,58 @@ class ChangeFilenameScreen extends StatelessWidget {
                 ),
               ],
             ),
+            const SizedBox(height: 12),
+            // Template quick presets & options
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                const Text('Presets:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                ActionChip(
+                  label: const Text('IMG_<yyyyMMdd_HHmmss>_[nnnn]'),
+                  onPressed: () {
+                    context.read<ChangeFilenameProvider>().setFormatMask('IMG_<yyyyMMdd_HHmmss>_[nnnn]');
+                    context.read<ChangeFilenameProvider>().previewNames();
+                  },
+                ),
+                ActionChip(
+                  label: const Text('<yyyy-MM-dd HH.mm.ss>'),
+                  onPressed: () {
+                    context.read<ChangeFilenameProvider>().setFormatMask('<yyyy-MM-dd HH.mm.ss>');
+                    context.read<ChangeFilenameProvider>().previewNames();
+                  },
+                ),
+                ActionChip(
+                  label: const Text('<yyyyMMdd_HHmmss>'),
+                  onPressed: () {
+                    context.read<ChangeFilenameProvider>().setFormatMask('<yyyyMMdd_HHmmss>');
+                    context.read<ChangeFilenameProvider>().previewNames();
+                  },
+                ),
+                ActionChip(
+                  label: const Text('Photo_[nnnn]_<yyyyMMdd>'),
+                  onPressed: () {
+                    context.read<ChangeFilenameProvider>().setFormatMask('Photo_[nnnn]_<yyyyMMdd>');
+                    context.read<ChangeFilenameProvider>().previewNames();
+                  },
+                ),
+              ],
+            ),
+            if (provider.selectedSource == DateSource.taken) ...[
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Checkbox(
+                    value: provider.ignoreMissingDateTaken,
+                    onChanged: (val) {
+                      context.read<ChangeFilenameProvider>().toggleIgnoreMissingDateTaken(val ?? false);
+                    },
+                  ),
+                  const Text('Ignore items that do not have EXIF Date Taken (skip rename)'),
+                ],
+              ),
+            ],
           ],
         ),
       ),
@@ -138,20 +220,57 @@ class ChangeFilenameScreen extends StatelessWidget {
         itemBuilder: (context, index) {
           final item = provider.items[index];
           String title = item.originalName;
-          String subtext = 'Error generating preview';
+          String subtext = item.statusMessage ?? 'Error generating preview';
           Color subtextColor = Colors.red;
 
           if (!item.isError && item.previewName != null) {
             subtext = '-> ${item.previewName}';
             subtextColor = item.isSuccess ? Colors.green : Colors.blue;
+          } else if (item.isError && item.previewName != null && provider.selectedSource == DateSource.taken) {
+            subtext = '-> ${item.previewName} (${item.statusMessage})';
+            subtextColor = Colors.orange;
           }
 
           return ListTile(
             leading: Icon(
-              item.isSuccess ? Icons.check_circle : (item.isError ? Icons.error : Icons.edit_document),
-              color: item.isSuccess ? Colors.green : (item.isError ? Colors.red : Colors.grey),
+              item.isSuccess
+                  ? Icons.check_circle
+                  : (item.isError && !(provider.selectedSource == DateSource.taken && !provider.ignoreMissingDateTaken)
+                      ? Icons.error
+                      : Icons.edit_document),
+              color: item.isSuccess
+                  ? Colors.green
+                  : (item.isError
+                      ? (item.hasDateTaken ? Colors.red : Colors.orange)
+                      : Colors.blue),
             ),
-            title: Text(title, style: TextStyle(decoration: item.isSuccess ? TextDecoration.lineThrough : null)),
+            title: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    title,
+                    style: TextStyle(
+                      fontWeight: item.hasDateTaken ? FontWeight.bold : FontWeight.normal,
+                      decoration: item.isSuccess ? TextDecoration.lineThrough : null,
+                    ),
+                  ),
+                ),
+                if (item.hasDateTaken)
+                  Container(
+                    margin: const EdgeInsets.only(left: 8),
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Colors.blue.withValues(alpha: 0.15),
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: Colors.blue.withValues(alpha: 0.4)),
+                    ),
+                    child: const Text(
+                      '(T)',
+                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.blue),
+                    ),
+                  ),
+              ],
+            ),
             subtitle: Text(subtext, style: TextStyle(color: subtextColor, fontWeight: FontWeight.bold)),
             trailing: IconButton(
               icon: const Icon(Icons.close, color: Colors.red),
@@ -184,3 +303,4 @@ class ChangeFilenameScreen extends StatelessWidget {
     );
   }
 }
+

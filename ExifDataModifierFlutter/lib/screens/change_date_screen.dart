@@ -207,23 +207,52 @@ class _ChangeDateScreenState extends State<ChangeDateScreen> {
 
             const SizedBox(height: 12),
 
-            // Row 2: Format Mask Textfield
-            TextFormField(
-              controller: _maskController,
-              enabled: provider.items.isNotEmpty && !provider.isProcessing,
-              decoration: const InputDecoration(
-                labelText: 'Format Mask',
-                hintText: 'e.g. *yyyyMMdd*HHmmss',
-                border: OutlineInputBorder(),
-                helperText:
-                    'Tokens: yyyy yy MM dd HH mm ss  |  * = wildcard prefix/suffix',
-                isDense: true,
-                contentPadding:
-                    EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              ),
-              onChanged: (val) {
-                provider.updateActiveMask(val);
-              },
+            // Row 2: Format Mask & Ignore Suffix
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: TextFormField(
+                    controller: _maskController,
+                    enabled: provider.items.isNotEmpty && !provider.isProcessing,
+                    decoration: const InputDecoration(
+                      labelText: 'Format Mask',
+                      hintText: 'e.g. *yyyyMMdd*HHmmss',
+                      border: OutlineInputBorder(),
+                      helperText:
+                          'Tokens: yyyy yy MM dd HH mm ss  |  * = wildcard prefix/suffix',
+                      isDense: true,
+                      contentPadding:
+                          EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    ),
+                    onChanged: (val) {
+                      provider.updateActiveMask(val);
+                    },
+                  ),
+                ),
+                const SizedBox(width: 12),
+                SizedBox(
+                  width: 140,
+                  child: TextFormField(
+                    initialValue: provider.ignoreSuffixCount.toString(),
+                    enabled: !provider.isProcessing,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Ignore Suffix',
+                      hintText: '0',
+                      helperText: 'Chars at end',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                      contentPadding:
+                          EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    ),
+                    onChanged: (val) {
+                      final n = int.tryParse(val) ?? 0;
+                      provider.setIgnoreSuffixCount(n);
+                    },
+                  ),
+                ),
+              ],
             ),
 
             const SizedBox(height: 4),

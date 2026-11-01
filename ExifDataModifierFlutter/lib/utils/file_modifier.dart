@@ -136,6 +136,11 @@ class FileModifier {
       }
 
       final newPath = p.join(directory, newName + extension);
+      if (newPath == oldPath) return newPath;
+      if (await File(newPath).exists()) {
+        // Prevent accidental overwrite
+        return null;
+      }
       await file.rename(newPath);
       return newPath;
     } catch (_) {

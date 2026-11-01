@@ -50,14 +50,43 @@ class ChangeDateProvider extends ChangeNotifier {
   int progressTotal = 0;
   String progressLabel = '';
 
-  void toggleUseWildcardSeparators(bool value) {
-    useWildcardSeparators = value;
+  /// Number of trailing characters before file extension to ignore when detecting masks & grouping.
+  int ignoreSuffixCount = 0;
+
+  void setIgnoreSuffixCount(int count) {
+    final clamped = count.clamp(0, 50);
+    if (ignoreSuffixCount == clamped) return;
+    ignoreSuffixCount = clamped;
+    _recomputeAllMasks();
+    _autoSelectBestGroup();
+    _refreshAllDates();
+    notifyListeners();
+  }
+
+  String _getEffectiveFilename(String filename) {
+    if (ignoreSuffixCount <= 0) return filename;
+    final lastDot = filename.lastIndexOf('.');
+    final ext = lastDot != -1 ? filename.substring(lastDot) : '';
+    final stem = lastDot != -1 ? filename.substring(0, lastDot) : filename;
+    if (stem.length > ignoreSuffixCount) {
+      return stem.substring(0, stem.length - ignoreSuffixCount) + ext;
+    }
+    return filename;
+  }
+
+  void _recomputeAllMasks() {
     for (var item in items) {
+      final effective = _getEffectiveFilename(item.filename);
       item.detectedMask = DateExtractor.autoDetectMask(
-        item.filename,
+        effective,
         useWildcardsForSeparators: useWildcardSeparators,
       );
     }
+  }
+
+  void toggleUseWildcardSeparators(bool value) {
+    useWildcardSeparators = value;
+    _recomputeAllMasks();
     _autoSelectBestGroup();
     _refreshAllDates();
     notifyListeners();
@@ -115,7 +144,9 @@ class ChangeDateProvider extends ChangeNotifier {
 
     for (final item in targetItems) {
       item.detectedMask = newMask;
-      final date = DateExtractor.extractDate(item.filename, newMask);
+      final effective = _getEffectiveFilename(item.filename);
+      var date = DateExtractor.extractDate(effective, newMask);
+      date ??= DateExtractor.extractDate(item.filename, newMask);
       item.extractedDate = date;
       item.isError = date == null;
       item.isSuccess = false;
@@ -144,7 +175,8 @@ class ChangeDateProvider extends ChangeNotifier {
       } else if (FileSystemEntity.isFileSync(path)) {
         if (!items.any((item) => item.path == path)) {
           final filename = p.basename(path);
-          final mask = DateExtractor.autoDetectMask(filename,
+          final effective = _getEffectiveFilename(filename);
+          final mask = DateExtractor.autoDetectMask(effective,
               useWildcardsForSeparators: useWildcardSeparators);
           items.add(FileDateItem(
             file: file,
@@ -181,7 +213,8 @@ class ChangeDateProvider extends ChangeNotifier {
         if (entity is File &&
             !items.any((item) => item.path == entity.path)) {
           final filename = p.basename(entity.path);
-          final mask = DateExtractor.autoDetectMask(filename,
+          final effective = _getEffectiveFilename(filename);
+          final mask = DateExtractor.autoDetectMask(effective,
               useWildcardsForSeparators: useWildcardSeparators);
           items.add(FileDateItem(
             file: entity,
@@ -247,7 +280,9 @@ class ChangeDateProvider extends ChangeNotifier {
     for (var item in items) {
       final mask = item.detectedMask;
       if (mask != null && mask.isNotEmpty) {
-        final date = DateExtractor.extractDate(item.filename, mask);
+        final effective = _getEffectiveFilename(item.filename);
+        var date = DateExtractor.extractDate(effective, mask);
+        date ??= DateExtractor.extractDate(item.filename, mask);
         item.extractedDate = date;
         item.isError = date == null;
         item.isSuccess = false;
